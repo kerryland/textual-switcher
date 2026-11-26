@@ -1,10 +1,10 @@
 import unicodedata
-from curses.ascii import isprint
 from fuzzywuzzy import fuzz
 
 
 def filter_printable(s):
-    return ''.join(c for c in s if c in string.printable)
+    """Keep printable characters (including non-ASCII), drop control chars."""
+    return ''.join(c for c in s if c.isprintable())
 
 
 class ListFilter(object):
@@ -12,9 +12,16 @@ class ListFilter(object):
         self._search_key = ""
 
     def update_search_key(self, search_key):
-        self._search_key = self._normalize(search_key).decode('utf-8','ignore')
+        self._search_key = self._normalize(search_key)
 
     def _normalize(self, title):
+        if title is None:
+            return ""
+        if isinstance(title, bytes):
+            title = title.decode('utf-8', 'ignore')
+        elif not isinstance(title, str):
+            title = str(title)
+        title = unicodedata.normalize('NFKD', title)
         title = filter_printable(title)
         for c in [" ", "\n", "\t"]:
             title = title.replace(c, "")
@@ -25,6 +32,8 @@ class ListFilter(object):
         if not self._search_key:
             return 100
         candidate = self._normalize(candidate)
+        if not candidate:
+            return 0
         if candidate in self._search_key or self._search_key in candidate:
             return 100
         score = fuzz.ratio(self._search_key, candidate)
