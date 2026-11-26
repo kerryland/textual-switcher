@@ -6,7 +6,7 @@ import subprocess
 gi.require_version('Gtk', '3.0')
 gi.require_version('GdkPixbuf', '2.0')
 from gi.repository.GdkPixbuf import Pixbuf, InterpType
-from gi.repository import Gtk, GdkX11
+from gi.repository import Gtk, GdkX11, GLib
 import pidfile
 import listfilter
 import tabcontrol
@@ -163,7 +163,7 @@ class EntryWindow(Gtk.Window):
             if window.is_browser():
                 self._add_tabs_of_window_to_tree(window, row_iter)
         self._enforce_expanded_mode()
-        self._select_first_window()
+        self._restore_row_index_or_select_first()
 
     def _add_tabs_of_window_to_tree(self, window, row_iter):
         if window.pid in self._tabs:
@@ -193,6 +193,10 @@ class EntryWindow(Gtk.Window):
         self._tabcontrol.async_list_browsers_tabs(active_browsers)
 
     def _update_tabs_callback(self, pid, tabs):
+        if self._windows is not None and \
+                pid not in [window.pid for window in self._windows.values()]:
+            # Tabs of a window that is already gone (e.g. killed from the list)
+            return
         self._tabs[pid] = tabs
         self._refresh_tree()
 
@@ -382,6 +386,20 @@ class EntryWindow(Gtk.Window):
         if len(self._tree):
             self._treeview.set_cursor(0)
 
+    def _restore_row_index_or_select_first(self):
+        row_index = getattr(self, "_row_index_to_restore", None)
+        self._row_index_to_restore = None
+        if row_index is None:
+            self._select_first_window()
+            return
+        self._select_near_row(row_index)
+
+    def _select_near_row(self, row_index):
+        nr_rows = len(self._treeview.get_model())
+        if nr_rows == 0:
+            return
+        self._treeview.set_cursor(min(max(row_index, 0), nr_rows - 1))
+
     def _get_score(self, title, wm_class):
         score = self._listfilter.get_candidate_score(title)
         if wm_class is not None and wm_class:
@@ -416,9 +434,57 @@ class EntryWindow(Gtk.Window):
 
     def _send_signal_to_selected_process(self, signal_type):
         window_id = self._get_value_of_selected_row(self._COL_NR_WINDOW_ID)
-        window = self._windows[window_id]
-        os.kill(window.pid, signal_type)
-        self._async_list_windows()
+        if window_id is None:
+            return
+        window = self._windows.get(window_id)
+        if window is None:
+            return
+        pid = window.pid
+        try:
+            os.kill(pid, signal_type)
+        except ProcessLookupError:
+            # Process is already gone; the row is stale, drop it anyway
+            pass
+        except PermissionError:
+            self._help_label.set_text("Not allowed to signal PID {}".format(pid))
+            return
+        row_index = self._remove_window_from_list(window_id)
+        # SIGTERM may be ignored, so check back later and re-list if needed
+        GLib.timeout_add(1000, self._reconcile_after_kill, pid, row_index)
+
+    def _remove_window_from_list(self, window_id):
+        cursor = self._treeview.get_cursor()[0]
+        row_index = cursor.get_indices()[0] if cursor is not None else 0
+        _iter = self._tree.get_iter_first()
+        while _iter is not None:
+            if self._tree.get_value(_iter, self._COL_NR_WINDOW_ID) == window_id:
+                # Removes the window row together with its tab rows
+                self._tree.remove(_iter)
+                break
+            _iter = self._tree.iter_next(_iter)
+        window = self._windows.pop(window_id, None)
+        if window is not None:
+            self._tabs.pop(window.pid, None)
+        self._treefilter.refilter()
+        self._select_near_row(row_index)
+        return row_index
+
+    def _reconcile_after_kill(self, pid, row_index):
+        try:
+            os.kill(pid, 0)
+            still_alive = True
+        except ProcessLookupError:
+            still_alive = False
+        except PermissionError:
+            still_alive = True
+        killed_process_owned_other_windows = \
+            any(window.pid == pid for window in self._windows.values())
+        if still_alive or killed_process_owned_other_windows:
+            # The process survived SIGTERM (or owned more windows), so the
+            # list is not accurate anymore: reload it, keeping the row.
+            self._row_index_to_restore = row_index
+            self._async_list_windows()
+        return False
 
     def _toggle_help_text(self):
         if self._help_label.get_text() == self.SHORT_HELP_TEXT:
